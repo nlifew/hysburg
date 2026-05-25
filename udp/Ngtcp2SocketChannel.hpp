@@ -50,7 +50,7 @@ namespace internal {
 
 // 编译期雷达：在变长参数列表 Args... 中，找到第一个 void* 的索引位置
 template <typename... Args>
-constexpr size_t find_user_data_idx() {
+constexpr size_t FIND_USER_DATA_IDX() {
     if constexpr (sizeof...(Args) == 0) {
         return static_cast<size_t>(-1);
     } else {
@@ -71,7 +71,7 @@ template <typename Class, typename R, typename... Args, R (Class::*MemFn)(Args..
 struct Ngtcp2Thunk<MemFn> {
     static R invoke(Args... args) {
         // 1. 编译期算出 user_data 在参数包中的精准下标！零运行时开销。
-        constexpr size_t idx = find_user_data_idx<Args...>();
+        constexpr size_t idx = FIND_USER_DATA_IDX<Args...>();
         static_assert(
                 idx != static_cast<size_t>(-1),
                 "The callback signature must contain a 'void*' argument for user_data."
@@ -116,7 +116,7 @@ public:
 
 }
 
-struct Ngtcp2SocketChannel: public Channel {
+class Ngtcp2SocketChannel: public Channel {
 
     /**
      * ngtcp2 相关
@@ -214,13 +214,16 @@ struct Ngtcp2SocketChannel: public Channel {
 
     void initParams() {
         ngtcp2_transport_params_default(&mParams);
-        mParams.initial_max_data = 1 * 1024 * 1024;
-        mParams.initial_max_stream_data_bidi_local = 1 * 1024 * 1024;
-        mParams.initial_max_stream_data_bidi_remote = 1 * 1024 * 1024;
-        mParams.initial_max_streams_bidi = UINT32_MAX;
+
+        mParams.initial_max_stream_data_bidi_local = 16 * 1024 * 1024;
+        mParams.initial_max_stream_data_bidi_remote = 0;
+        mParams.initial_max_stream_data_uni = 16 * 1024 * 1024;
+        mParams.initial_max_data = 24 * 1024 * 1024;
+        mParams.initial_max_streams_bidi = 0;
+        mParams.initial_max_streams_uni = 100;
+//        mParams.active_connection_id_limit = 7;
         mParams.grease_quic_bit = 1;
         mParams.max_idle_timeout = 30 * NGTCP2_SECONDS;
-//        mParams.max_udp_payload_size = NGTCP2_MAX_UDP_PAYLOAD_SIZE;
     }
 
     void initCallback() {
@@ -486,7 +489,6 @@ struct Ngtcp2SocketChannel: public Channel {
         std::array<uint8_t, PACKETS_NUM * PER_PACKET_SIZE> dataArray;   // NOLINT(*-pro-type-member-init)
         std::array<UdpSocket::Packet, PACKETS_NUM> packetArray;         // NOLINT(*-pro-type-member-init)
         std::array<iovec, PACKETS_NUM> iovecArray;                      // NOLINT(*-pro-type-member-init)
-        std::array<sockaddr_storage, PACKETS_NUM> destArray;            // NOLINT(*-pro-type-member-init)
         std::array<sockaddr_storage, PACKETS_NUM> srcArray;             // NOLINT(*-pro-type-member-init)
 
         for (size_t i = 0; i < PACKETS_NUM; ++i) {
@@ -496,39 +498,45 @@ struct Ngtcp2SocketChannel: public Channel {
             };
             packetArray[i] = {
                     .src = &srcArray[i],
-                    .dest = &destArray[i],
+                    .dest = nullptr,
                     .vec = { &vec, 1 },
                     .dataLen = 0,
                     .flag = 0,
             };
         }
 
-        // 收包。注意：为了防止事件饥饿，不要死循环一直收包
-        // 这对 bbr 等对时延敏感的 cc 算法的影响更大
-        auto num = mSocket.recvFrom(packetArray);
-        if (num <= 0) {
-            // 当udp不可达时，内核会收到ICMP消息，libuv 会将其视为可读事件向上层回调
-            // 这里直接返回就好了
-            LOGD("error, mSocket.recvFrom()='%zd'", num);
-            return;
-        }
+        // 排干内核缓冲区后再写，尽可能多的收包批量 ACK，减少 ACK 数量。
+        // 参考 b09client 的 on_read + 1ms BBR 友好时限。
+        bool alreadyFeedData = false;
+        const auto startTime = uv_hrtime();
 
-        for (int i = 0; i < num; ++i) {
+        for (ssize_t i = 0, num = 0; ; i += 1) {
+            if (i >= num && (num = mSocket.recvFrom(packetArray)) <= 0) {
+                // 当udp不可达时，内核会收到ICMP消息，libuv 会将其视为可读事件向上层回调
+                // 这里直接返回就好了
+                break;
+            }
             std::span<uint8_t> data = {
                     static_cast<uint8_t*>(iovecArray[i].iov_base),
                     static_cast<size_t>(packetArray[i].dataLen),
             };
-            if (!isRecvUdpDataOk(data)) {
+            if (!isRecvUdpDataOk(data, srcArray[i])) {
                 continue;
             }
-            if (feed_data(data, srcArray[i], destArray[i]) < 0) {
-                return;
+            if (feed_data(data) < 0) {
+                break;
+            }
+            alreadyFeedData = true;
+            if (uv_hrtime() - startTime > NGTCP2_MILLISECONDS) {
+                break;
             }
         }
-        on_write();
+        if (alreadyFeedData) {
+            on_write();
+        }
     }
 
-    bool isRecvUdpDataOk(std::span<uint8_t> data) {
+    bool isRecvUdpDataOk(std::span<uint8_t> data, sockaddr_storage &srcAddr) {
         // 必须要做一个检查，udp 初始化早于 conn，销毁晚于 conn
         if (mConn == nullptr) {
             return false;
@@ -537,31 +545,19 @@ struct Ngtcp2SocketChannel: public Channel {
         if (data.size() < 21) {
             return false;
         }
-//        // 注意 addr 并不一定就等于 mRemoteAddress。因为在 udp connect 之前，
-//        // 内核并不会过滤掉其他地址的 udp 包。udp socket 在初始化到 connect 之间肯定有时间间隔的
-//        // 考虑到服务器地址不会改变，这里简单做一下过滤
-//        if (!Net::equals(&mRemoteAddress.storage, &addr)) {
-//            return false;
-//        }
+        // 注意 addr 并不一定就等于 mRemoteAddress。因为在 udp connect 之前，
+        // 内核并不会过滤掉其他地址的 udp 包。udp socket 在初始化到 connect 之间肯定有时间间隔的
+        // 考虑到服务器地址不会改变，这里简单做一下过滤
+        if (!Net::equals(&mRemoteAddress.storage, &srcAddr)) {
+            return false;
+        }
         return true;
     }
 
-    int feed_data(std::span<uint8_t> data, sockaddr_storage &src, sockaddr_storage &dest) {
-        ngtcp2_path path = {
-                .local = {
-                        .addr = reinterpret_cast<sockaddr*>(&dest),
-                        .addrlen = Net::getSockLen(dest.ss_family),
-                },
-                .remote = {
-                        .addr = reinterpret_cast<sockaddr*>(&src),
-                        .addrlen = Net::getSockLen(src.ss_family),
-                },
-                .user_data = nullptr,
-        };
-
+    int feed_data(std::span<uint8_t> data) {
         // TODO 增加 ecn 支持
         auto ret = ngtcp2_conn_read_pkt(
-                mConn, &path, nullptr, data.data(), data.size(), uv_hrtime()
+                mConn, &mPath, nullptr, data.data(), data.size(), uv_hrtime()
         );
         if (ret != 0) {
             LOGD("ngtcp2_conn_read_pkt()='%d'(%s)", ret, ngtcp2_strerror(ret));
@@ -906,10 +902,10 @@ struct Ngtcp2SocketChannel: public Channel {
         uint64_t diff = 0;
         auto now = uv_hrtime();
         if (now > expiry) {
-            LOGD("next tick: expired '%lld' ms, reset to 0", (now - expiry) / NGTCP2_MILLISECONDS);
+//            LOGD("next tick: expired '%lld' ms, reset to 0", (now - expiry) / NGTCP2_MILLISECONDS);
         } else {
             diff = std::max((expiry - now) / NGTCP2_MILLISECONDS, (uint64_t) 1); // [1]
-            LOGD("next tick: '%lld' ms", diff);
+//            LOGD("next tick: '%lld' ms", diff);
         }
         // [1]. 向上取整，防止多次自旋。libuv 可能会在定时器到达之前就唤醒 timeout，
         // 如果不取整，diff 是 0，会在下次事件循环中立即调用 timeout，一直自旋直到时间真的到达
@@ -919,7 +915,7 @@ struct Ngtcp2SocketChannel: public Channel {
     }
 
     void onTimeout() {
-        LOGD("timeout !");
+//        LOGD("timeout !");
         auto ts = uv_hrtime();
         auto ret = ngtcp2_conn_handle_expiry(mConn, ts);
         if (ret == 0) {
@@ -979,7 +975,7 @@ struct Ngtcp2SocketChannel: public Channel {
         auto *streamMsg = msg->as<StreamMsg>();
         switch (streamMsg->type) {
             case StreamMsgType::OPEN:
-                doOpenStream(promise);
+                doOpenStream(promise, true);
                 break;
             case StreamMsgType::READ:
                 setResult(false, promise);
@@ -995,10 +991,12 @@ struct Ngtcp2SocketChannel: public Channel {
                 break;
         }
     }
-
-    int64_t doOpenStream(PromisePtr<void> &promise) {
+public:
+    int64_t doOpenStream(PromisePtr<void> &promise, bool uni) {
         int64_t streamId = -1;
-        auto ret = ngtcp2_conn_open_bidi_stream(mConn, &streamId, this);
+        auto ret = uni ?
+                ngtcp2_conn_open_uni_stream(mConn, &streamId, nullptr) :
+                ngtcp2_conn_open_bidi_stream(mConn, &streamId, nullptr);
         if (ret != 0) {
             setResult(false, promise);
             return INT64_MAX;
@@ -1075,6 +1073,37 @@ struct Ngtcp2SocketChannel: public Channel {
 
         // TODO 移除正在等待写入的数据，并通知 promise
         if (mConn) {
+            ngtcp2_conn_info info {};
+            ngtcp2_conn_get_conn_info(mConn, &info);
+
+            LOGI(
+                    "\n# Connection Statistics (see ngtcp2_conn_info for details) \n"
+                    "latest_rtt=%llums\n"
+                    "min_rtt=%llums\n"
+                    "smoothed_rtt=%llums\n"
+                    "rttvar=%llums\n"
+                    "cwnd=%llu\n"
+                    "ssthresh=%llu\n"
+                    "bytes_in_flight=%llu\n"
+                    "pkt_sent=%llu\n"
+                    "bytes_sent=%llu\n"
+                    "pkt_recv=%llu\n"
+                    "bytes_recv=%llu\n"
+                    "pkt_lost=%llu\n"
+                    "bytes_lost=%llu\n"
+                    "ping_recv=%llu\n"
+                    "pkt_discarded=%llu\n",
+                    info.latest_rtt / NGTCP2_MILLISECONDS,
+                    info.min_rtt / NGTCP2_MILLISECONDS,
+                    info.smoothed_rtt / NGTCP2_MILLISECONDS,
+                    info.rttvar / NGTCP2_MILLISECONDS,
+                    info.cwnd, info.ssthresh, info.bytes_in_flight,
+                    info.pkt_sent, info.bytes_sent,
+                    info.pkt_recv, info.bytes_recv,
+                    info.pkt_lost, info.bytes_lost,
+                    info.ping_recv, info.pkt_discarded
+            );
+
             ngtcp2_conn_del(mConn);
             mConn = nullptr;
         }
@@ -1119,6 +1148,11 @@ public:
             self->template applyOption<K>(std::move(v));
         });
     }
+
+    SSL *getSSL() { return mSSL.get(); }
+    const SSL *getSSL() const { return mSSL.get(); }
+
+
 };
 
 }
