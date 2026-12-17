@@ -92,10 +92,10 @@ struct UnixUdpSocket {
             ipv4->sin_port = htons(port);
             return 0;
         }
-        if (cmsg->cmsg_level == IPPROTO_IP && cmsg->cmsg_type == IPV6_PKTINFO) {
+        if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_PKTINFO) {
             auto pkiInfo = reinterpret_cast<const in6_pktinfo*>(CMSG_DATA(cmsg));
             auto ipv6 = reinterpret_cast<sockaddr_in6*>(out);
-            ipv6->sin6_family = AF_INET;
+            ipv6->sin6_family = AF_INET6;
             ipv6->sin6_addr = pkiInfo->ipi6_addr;
             ipv6->sin6_port = htons(port);
             return 0;
@@ -112,6 +112,7 @@ struct UnixUdpSocket {
         if (cmsg->cmsg_level == IPPROTO_IPV6 && cmsg->cmsg_type == IPV6_TCLASS) {
             auto tc = *reinterpret_cast<const uint8_t*>(CMSG_DATA(cmsg));
             *ecn = tc & 0x03;
+            return 0;
         }
         return -1;
     }

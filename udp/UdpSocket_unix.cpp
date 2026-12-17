@@ -216,7 +216,7 @@ ssize_t UdpSocket::recvFrom(std::span<Packet> packets) {
     } while (ret == -1 && errno == EINTR);
 
     for (int i = 0; i < ret; i ++) {
-        int ecn = -1;
+        int ecn = 0;
         packets[i].flag = 0;
         packets[i].dataLen = static_cast<int>(msghdrBuf[i].msg_len);
 
@@ -227,16 +227,14 @@ ssize_t UdpSocket::recvFrom(std::span<Packet> packets) {
 
         auto msg = &msghdrBuf[i].msg_hdr;
         for (auto* cmsg = CMSG_FIRSTHDR(msg); cmsg; cmsg = CMSG_NXTHDR(msg, cmsg)) {
-            if (ecn == -1) {
-                UnixUdpSocket::recvEcn(cmsg, &ecn);
-            }
+            UnixUdpSocket::recvEcn(cmsg, &ecn);
             if (dest != nullptr && dest->ss_family == AF_UNSPEC) {
                 UnixUdpSocket::recvDestAddr(cmsg, dest, port);
             }
         }
 
-        if ((msg->msg_flags & FLAG_TRUNC)) { packets[i].flag |= FLAG_TRUNC; }
-        packets[i].flag |= ecn << FLAG_ECN_SHIFT;
+        if ((msg->msg_flags & MSG_TRUNC)) { packets[i].flag |= FLAG_TRUNC; }
+        packets[i].flag |= (ecn & 0x03) << FLAG_ECN_SHIFT;
     }
     return ret;
 }
