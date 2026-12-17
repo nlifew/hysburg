@@ -201,17 +201,62 @@ class Ngtcp2SocketChannel: public Channel {
         }
     };
 
+    enum class Lifecycle : uint8_t {
+        Init,        // 构造完成，doRegister() 尚未完成
+        Registered,  // handler 已安装，等待握手确认
+        Activating,  // 已收到 handshake_confirmed，等待 drainDeferred() 派发 channelActive
+        Active,      // channelActive 已派发，可正常收发和派发 pipeline 事件
+        Closing,     // doClose() 已调用或 ngtcp2 已进入 closing/draining
+        Closed,      // onConnClose() 已执行，清理完成
+    };
+
+    Lifecycle mLifecycle = Lifecycle::Init;
+
+    [[nodiscard]] bool isRegistered() const { return mLifecycle != Lifecycle::Init; }
+    [[nodiscard]] bool isActive() const { return mLifecycle == Lifecycle::Active; }
+    [[nodiscard]] bool isClosing() const {
+        return mLifecycle == Lifecycle::Closing || mLifecycle == Lifecycle::Closed;
+    }
+    [[nodiscard]] bool isClosed() const { return mLifecycle == Lifecycle::Closed; }
+
+    void setLifecycle(Lifecycle next) {
+        const auto cur = mLifecycle;
+        bool valid = false;
+        switch (cur) {
+            case Lifecycle::Init:
+                valid = next == Lifecycle::Registered || next == Lifecycle::Closed;
+                break;
+            case Lifecycle::Registered:
+                valid = next == Lifecycle::Activating ||
+                        next == Lifecycle::Closing ||
+                        next == Lifecycle::Closed;
+                break;
+            case Lifecycle::Activating:
+                valid = next == Lifecycle::Active ||
+                        next == Lifecycle::Closing ||
+                        next == Lifecycle::Closed;
+                break;
+            case Lifecycle::Active:
+                valid = next == Lifecycle::Closing || next == Lifecycle::Closed;
+                break;
+            case Lifecycle::Closing:
+                valid = next == Lifecycle::Closed;
+                break;
+            case Lifecycle::Closed:
+                break;
+        }
+        CHECK(valid, "invalid lifecycle transition '%d' -> '%d'", (int) cur, (int) next)
+        mLifecycle = next;
+    }
+
     std::map<int64_t, Stream> mStreamMap;
 
     // ngtcp2 回调里不能直接触发 pipeline（handler 可能重入 ngtcp2），事件统一延迟到
     // ngtcp2 调用返回后再派发；Promise listener 由 Future 自身 post 到事件循环后续 turn。
     std::vector<AnyPtr> mPendingEvents;
-    bool mPendingActive = false;
-    bool mActiveFired = false;
+    // drainDeferred() 重入保护，和生命周期状态正交
     bool mDraining = false;
-    bool mClosed = false;
-    bool mClosing = false;
-    bool mRegistered = false;
+    // closing/draining 阶段 3×PTO 定时器是否已经启动
     bool mClosingTimerArmed = false;
 
     // 用于与原始 h09 对照的性能/行为统计
@@ -326,22 +371,19 @@ class Ngtcp2SocketChannel: public Channel {
         }
         mDraining = true;
 
-        if (mPendingActive && !mActiveFired) {
-            mPendingActive = false;
-            if (!mClosed && mConn != nullptr) {
-                mActiveFired = true;
-                mPipeline.fireChannelActive();
-                setResult(true, mConnectPromise);
-            }
+        if (mLifecycle == Lifecycle::Activating && mConn != nullptr) {
+            setLifecycle(Lifecycle::Active);
+            mPipeline.fireChannelActive();
+            setResult(true, mConnectPromise);
         }
 
-        if (mClosed || mClosing) {
+        if (isClosing()) {
             mPendingEvents.clear();
-        } else if (mActiveFired && mPipeline.isActive()) {
+        } else if (isActive() && mPipeline.isActive()) {
             auto events = std::move(mPendingEvents);
             mPendingEvents.clear();
             for (auto &ev : events) {
-                if (mClosed || mClosing || !mPipeline.isActive()) {
+                if (isClosing() || !mPipeline.isActive()) {
                     break;
                 }
                 mPipeline.fireChannelRead(std::move(ev));
@@ -353,7 +395,9 @@ class Ngtcp2SocketChannel: public Channel {
 
     int on_handshake_confirmed(ngtcp2_conn *conn, void *user_data) {
         LOGD("handshake confirmed");
-        mPendingActive = true;
+        if (mLifecycle == Lifecycle::Registered) {
+            setLifecycle(Lifecycle::Activating);
+        }
         return 0;
     }
 
@@ -494,7 +538,7 @@ class Ngtcp2SocketChannel: public Channel {
 
 
     void doRegister() override {
-        if (mClosed) {
+        if (isClosed()) {
             setResult(false, mRegisterPromise);
             return;
         }
@@ -511,7 +555,7 @@ class Ngtcp2SocketChannel: public Channel {
         initParams();
 
         mPipeline.addAllHandlers(mExecutor);
-        mRegistered = true;
+        setLifecycle(Lifecycle::Registered);
         setResult(true, mRegisterPromise);
     }
 
@@ -734,7 +778,7 @@ class Ngtcp2SocketChannel: public Channel {
      * 避免在 pipeline/业务回调栈内重入 ngtcp2。
      */
     void scheduleWrite() {
-        if (mClosed) {
+        if (isClosed()) {
             return;
         }
         if (uv_is_active(reinterpret_cast<uv_handle_t*>(&mScheduleWriteTimer))) {
@@ -743,7 +787,7 @@ class Ngtcp2SocketChannel: public Channel {
         uv_timer_start(&mScheduleWriteTimer, [](uv_timer_t *timer) {
             uv_timer_stop(timer);
             auto self = static_cast<Ngtcp2SocketChannel*>(timer->data);
-            if (self->mClosed) {
+            if (self->isClosed()) {
                 return;
             }
             self->drainDeferred();
@@ -752,7 +796,7 @@ class Ngtcp2SocketChannel: public Channel {
     }
 
     void on_write() {
-        if (mClosed || mConn == nullptr) {
+        if (isClosed() || mConn == nullptr) {
             return;
         }
         mWriteCount += 1;
@@ -772,7 +816,7 @@ class Ngtcp2SocketChannel: public Channel {
             write_streams();
         }
         drainDeferred();
-        if (!mClosed && mConn != nullptr) {
+        if (!isClosed() && mConn != nullptr) {
             update_timer();
         }
     }
@@ -1094,7 +1138,7 @@ class Ngtcp2SocketChannel: public Channel {
         // CLOSING/DRAINING 期间不再依赖 ngtcp2_conn_get_expiry() 驱动定时器；
         // 按 RFC 9000 §10.2 等待 3×PTO（至少 500ms）后直接调用 onConnClose() 清理连接状态。
         // 定时器只 arm 一次，收到对端包时不会无限推后关闭时间。
-        if (mClosed || mConn == nullptr) {
+        if (isClosed() || mConn == nullptr) {
             return;
         }
         if (ngtcp2_conn_in_closing_period(mConn) || ngtcp2_conn_in_draining_period(mConn)) {
@@ -1132,7 +1176,7 @@ class Ngtcp2SocketChannel: public Channel {
     }
 
     void onTimeout() {
-        if (mClosed || mConn == nullptr) {
+        if (isClosed() || mConn == nullptr) {
             return;
         }
         mTimeoutCount += 1;
@@ -1193,7 +1237,7 @@ class Ngtcp2SocketChannel: public Channel {
             setResult(false, promise);
             return;
         }
-        if (mConn == nullptr || mClosed) {
+        if (mConn == nullptr || isClosing()) {
             setResult(false, promise);
             return;
         }
@@ -1218,7 +1262,7 @@ class Ngtcp2SocketChannel: public Channel {
     }
 public:
     int64_t doOpenStream(PromisePtr<void> &promise, bool uni) {
-        if (mConn == nullptr || mClosed) {
+        if (mConn == nullptr || isClosing()) {
             setResult(false, promise);
             return INT64_MAX;
         }
@@ -1283,7 +1327,7 @@ public:
     }
 
     void doResetStream(int64_t streamId, uint64_t errorCode, PromisePtr<void> &promise) {
-        if (mConn == nullptr || mClosed) {
+        if (mConn == nullptr || isClosing()) {
             setResult(false, promise);
             return;
         }
@@ -1317,17 +1361,16 @@ public:
         // QUIC 以连接为发送和聚合单位：flush 表示把当前连接上所有 stream 的已排队数据
         // 尽快交给 ngtcp2 打包发送，小块数据由 write_pkt / write_aggregate_pkt 合并到同一个
         // QUIC packet / GSO 批次里，不提供单 stream 的 flush 语义。
-        if (mConn == nullptr || mClosed) {
+        if (mConn == nullptr || isClosing()) {
             return;
         }
         scheduleWrite();
     }
 
     void doClose() override {
-        if (mClosed) {
+        if (isClosed()) {
             return;
         }
-        mClosing = true;
         // 尚未创建 ngtcp2_conn（未 connect 或 connect 初始化失败），直接走统一清理
         if (mConn == nullptr) {
             LOGD("ngtcp2.conn == nullptr, close channel directly");
@@ -1336,8 +1379,14 @@ public:
         }
         // 已经在 closing/draining 状态时不重复构造 CLOSE 帧，只确保关闭定时器已启动
         if (ngtcp2_conn_in_closing_period(mConn) || ngtcp2_conn_in_draining_period(mConn)) {
+            if (mLifecycle != Lifecycle::Closing) {
+                setLifecycle(Lifecycle::Closing);
+            }
             update_timer();
             return;
+        }
+        if (mLifecycle != Lifecycle::Closing) {
+            setLifecycle(Lifecycle::Closing);
         }
         // 关闭期间不会再发送这些尚未完成的写入
         failAllStreamPromises();
@@ -1354,16 +1403,15 @@ public:
     }
 
     void onConnClose() {
-        if (mClosed) {
+        if (isClosed()) {
             return;
         }
-        mClosed = true;
-        mClosing = true;
+        const bool wasRegistered = isRegistered();
+        setLifecycle(Lifecycle::Closed);
         mClosingTimerArmed = false;
         LOGD("onConnClose !");
 
         failAllStreamPromises();
-        mPendingActive = false;
         mPendingEvents.clear();
 
         if (mConn) {
@@ -1415,7 +1463,7 @@ public:
         }
         mStreamMap.clear();
 
-        if (mRegistered) {
+        if (wasRegistered) {
             // 关闭定时器
             std::array<uv_timer_t*, 2> handles = { &mTimer, &mScheduleWriteTimer };
             mUvCloser(handles.size());
@@ -1436,7 +1484,6 @@ public:
             // 还没完成 doRegister 就被关闭：把 registerIn 持有的自引用延后释放
             mExecutor->post([self = std::move(mSelf)]() mutable { self.reset(); });
         }
-        mActiveFired = false;
 
         // 未完成的写请求已由 failAllStreamPromises() 结算为失败，这里结算 connect/close future
         if (mConnectPromise != nullptr && !mConnectPromise->retain().isDone()) {
