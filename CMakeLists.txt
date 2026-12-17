@@ -4,6 +4,8 @@ project(hysburg)
 set(CMAKE_CXX_STANDARD 20)
 SET(CMAKE_INCLUDE_CURRENT_DIR ON)
 
+enable_testing()
+
 add_subdirectory(test)
 add_subdirectory(third_party)
 
