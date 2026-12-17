@@ -55,13 +55,12 @@ class Future: public std::enable_shared_from_this<Future<T>> {
         if (listeners.empty()) {
             return;
         }
-        if (mExecutor->inEventLoop()) {
-            for (auto &it : listeners) {
-                if (it.cb) { it.cb(*this); }
-            }
-            return;
-        }
-        // 现在比较麻烦，我们得在 eventLoop 中执行回调
+        // listener 总是在 Future 所属 EventLoop 线程上执行。
+        // 即使当前已经是 EventLoop 线程，也统一 post 到下一轮再执行：
+        // 1. setResult()/addListener() 不会同步重入调用方代码，
+        //    方便在 ngtcp2 等禁止重入的第三方回调里安全地结算 Promise；
+        // 2. 同步完成、跨线程完成、对已完成 Future 后注册 listener 三种路径
+        //    的执行时机保持一致，listener 按注册顺序在事件循环的后续 turn 执行。
         mExecutor->post([
                 self = Future<T>::shared_from_this(),
                 listeners = std::move(listeners)
@@ -151,6 +150,7 @@ public:
         return id;
     }
 
+    // 仅对尚未完成的 Future 有效；Future 已完成时 listener 已被移出并投递到 EventLoop
     void removeListener(int id) {
         std::unique_lock lockGuard(mMutex);
         for (auto it = mListeners.begin(); it != mListeners.end(); ++it) {
