@@ -46,6 +46,8 @@ struct StreamMsg {
     ByteBuf byteBuf;
     uint64_t errorCode = 0;
     bool fin = false;
+    bool bidi = false;  // OPEN 消息（请求或事件）使用：true 为双向流，false 为单向流
+    bool local = false; // OPEN 事件使用：true 表示本地发起的流
 };
 
 namespace internal {
@@ -412,6 +414,8 @@ class Ngtcp2SocketChannel: public Channel {
         auto msg = makeAnyIn<StreamMsg>(any);
         msg->streamId = stream_id;
         msg->type = StreamMsgType::OPEN;
+        msg->bidi = ngtcp2_is_bidi_stream(stream_id) != 0;
+        msg->local = ngtcp2_conn_is_local_stream(conn, stream_id) != 0;
         queueEvent(std::move(any));
         return 0;
     }
@@ -1244,7 +1248,7 @@ class Ngtcp2SocketChannel: public Channel {
         auto *streamMsg = msg->as<StreamMsg>();
         switch (streamMsg->type) {
             case StreamMsgType::OPEN:
-                doOpenStream(promise, true);
+                doOpenStream(promise, !streamMsg->bidi);
                 break;
             case StreamMsgType::READ:
                 setResult(false, promise);
