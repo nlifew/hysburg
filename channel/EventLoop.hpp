@@ -146,7 +146,7 @@ public:
     explicit Thread() = default;
     NO_COPY(Thread)
 
-    EventLoopPtr await() {
+    EventLoopPtr eventLoop() {
         std::unique_lock lockGuard(mMutex);
         while (true) {
             switch (mState) {
@@ -188,7 +188,7 @@ public:
     EventLoopPtr next() {
         auto index = mIndex.fetch_add(1, std::memory_order_relaxed) % mSize;
         std::call_once(mOnceFlags[index], [index, this]() {
-            mEventLoops[index] = Thread().await();
+            mEventLoops[index] = Thread().eventLoop();
             mEventLoops[index]->setParent(shared_from_this());
         });
         return mEventLoops[index];
