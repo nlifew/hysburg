@@ -3,9 +3,12 @@
 //#include "channel/UVSocketChannel.hpp"
 //#include "channel/ChannelHandler.hpp"
 //#include "channel/Socks5.hpp"
-//
-//using namespace hysburg;
-//
+
+#include "http/HttpCodec.hpp"
+
+
+using namespace hysburg;
+
 //struct Socks5InitRequestHandler: SimpleInboundChannelHandler<Socks5InitialRequest> {
 //
 //    void channelActive(hysburg::ChannelHandlerContext &ctx) noexcept override {
@@ -192,8 +195,8 @@ int main() {
 //
 //    b.listen(64)->sync();
 
-    while (true) {
-        uv_sleep(1000);
-    }
+    // while (true) {
+        // uv_sleep(1000);
+    // }
     return 0;
 }

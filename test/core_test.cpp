@@ -13,7 +13,7 @@
 #include "channel/ByteBuf.hpp"
 #include "channel/EventLoop.hpp"
 #include "channel/Future.hpp"
-#include "channel/HttpObject.hpp"
+#include "http/HttpObjectDecoder.hpp"
 #include "channel/UVSocketChannel.hpp"
 #include "util/LinkedList.hpp"
 
@@ -190,15 +190,19 @@ TEST_CASE(HttpRequestDecoderBasic) {
                   "\r\n"
                   "12345");
     std::vector<AnyPtr> out;
-    decoder.decode(ctx, in, out);
-    REQUIRE(out.size() == 1);
+    for (int i = 0; i < 4 && in.readableBytes() > 0; ++i) {
+        decoder.decode(ctx, in, out);
+    }
+    REQUIRE(out.size() == 2);
     auto *req = out[0]->is<HttpRequest>();
     REQUIRE(req != nullptr);
-    REQUIRE(req->isSuccess());
     REQUIRE(req->method() == "POST");
     REQUIRE(req->path() == "/submit");
     REQUIRE(req->header("host") == "example.com");
-    REQUIRE(req->body() == "12345");
+    auto *body = out[1]->is<HttpBody>();
+    REQUIRE(body != nullptr);
+    REQUIRE(body->payload() == "12345");
+    REQUIRE(body->last());
 }
 
 TEST_MAIN()
