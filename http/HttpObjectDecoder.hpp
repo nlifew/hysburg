@@ -381,7 +381,7 @@ protected:
 
         if (err == HPE_PAUSED || err == HPE_PAUSED_UPGRADE) {
             auto *pos = llhttp_get_error_pos(&mHttpParser);
-            CHECK(base >= pos && pos <= base + avail, "invalid header error_pos")
+            CHECK(pos >= base && pos <= base + avail, "invalid header error_pos")
             size_t headerSize = static_cast<size_t>(pos - base);
             out.emplace_back(takeHeaders(in, headerSize));
             mLastDecodedBytes = 0;
@@ -493,8 +493,11 @@ public:
 
         if (mPhase == Phase::Headers) {
             decodeHeaders(in, out);
-        } else if (mPhase == Phase::Body) {
+            return;
+        }
+        if (mPhase == Phase::Body) {
             decodeBody(in, out);
+            return;
         }
         CHECK(false, "impossible here")
     }
