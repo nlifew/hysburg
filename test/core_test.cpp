@@ -2,6 +2,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -62,6 +64,94 @@ TEST_CASE(FutureListenerDeferredAndOrdered) {
     REQUIRE(notRunInline.load());
     REQUIRE(first.load() == 1);
     REQUIRE(second.load() == 2);
+}
+
+TEST_CASE(FutureRemoveNextListenerInBatch) {
+    auto promise = makePromise<void>(Thread().eventLoop());
+    auto future = promise->future();
+    auto done = std::make_shared<std::promise<std::string>>();
+    std::string order;
+    int next = 0;
+    future->addListener([&](Future<void> &f) {
+        order += f.removeListener(next) ? 'A' : '!';
+        if (f.removeListener(next)) {
+            order += '!';
+        }
+        f.addListener([&order, done](auto &) { done->set_value(order + 'D'); });
+    });
+    next = future->addListener([&](auto &) { order += 'B'; });
+    future->addListener([&](auto &) { order += 'C'; });
+    promise->setSuccess();
+    REQUIRE(done->get_future().get() == "ACD");
+}
+
+TEST_CASE(FutureRemoveDuringDispatchFromAnotherThread) {
+    auto loop = Thread().eventLoop();
+    for (int i = 0; i < 100; ++i) {
+        auto promise = makePromise<void>(loop);
+        auto future = promise->future();
+        std::promise<void> entered, resume;
+        auto done = std::make_shared<std::promise<void>>();
+        int canceledCalls = 0, racingCalls = 0;
+        auto running = future->addListener([&](auto &) {
+            entered.set_value();
+            resume.get_future().wait();
+        });
+        auto pending = future->addListener([&](auto &) { ++canceledCalls; });
+        auto racing = future->addListener([&](auto &) { ++racingCalls; });
+        future->addListener([done](auto &) { done->set_value(); });
+        promise->setSuccess();
+
+        // 首个回调已进入，整个批次都已出队。放行后再与第三个回调竞争。
+        entered.get_future().wait();
+        bool removedRunning = future->removeListener(running);
+        bool removedPending = future->removeListener(pending);
+        resume.set_value();
+        bool removedRacing = future->removeListener(racing);
+        done->get_future().wait();
+        REQUIRE(!removedRunning);
+        REQUIRE(removedPending && canceledCalls == 0);
+        REQUIRE(racingCalls == (removedRacing ? 0 : 1));
+        REQUIRE(!future->removeListener(racing));
+    }
+}
+
+TEST_CASE(FutureRemoveMiddleListenerBeforeCompletion) {
+    auto promise = makePromise<void>(Thread().eventLoop());
+    auto future = promise->future();
+    auto order = std::make_shared<std::string>();
+    auto token = std::make_shared<int>(0);
+    std::weak_ptr<int> weak = token;
+    future->addListener([order](auto &) { *order += 'A'; });
+    const int middle = future->addListener([token = std::move(token)](auto &) { ++*token; });
+    future->addListener([order](auto &) { *order += 'C'; });
+
+    REQUIRE(!weak.expired());
+    REQUIRE(future->removeListener(middle));
+    REQUIRE(weak.expired());
+    future->addListener([order](auto &) { *order += 'D'; });
+    REQUIRE(!future->removeListener(middle));
+
+    auto done = std::make_shared<std::promise<std::string>>();
+    future->addListener([order, done](auto &) { done->set_value(*order); });
+    promise->setSuccess();
+    REQUIRE(done->get_future().get() == "ACD");
+}
+
+TEST_CASE(FutureRemoveReleasesCaptureOutsideLock) {
+    auto promise = makePromise<void>(Thread().eventLoop());
+    auto future = promise->future();
+    auto reentered = std::make_shared<bool>(false);
+    auto other = future->addListener([](auto &) {});
+    auto capture = std::shared_ptr<void>(nullptr, [weak = std::weak_ptr(future), reentered, other](void *) {
+        if (auto f = weak.lock()) {
+            *reentered = f->removeListener(other);
+        }
+    });
+    auto id = future->addListener([capture = std::move(capture)](auto &) {});
+    REQUIRE(future->removeListener(id));
+    REQUIRE(*reentered);
+    REQUIRE(!future->removeListener(id));
 }
 
 TEST_CASE(FutureAddListenerOnDoneIsDeferred) {
