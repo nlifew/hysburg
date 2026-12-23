@@ -184,7 +184,12 @@ class MessageToByteEncoder: public ChannelOutboundHandler
 {
 protected:
     virtual bool acceptOutboundMessage(Any &msg) {
-        return msg.is<MsgType>();
+        if constexpr (std::is_same_v<MsgType, Any>) {
+            (void) msg;
+            return true;
+        } else {
+            return msg.is<MsgType>();
+        }
     }
 
     virtual void encode(ChannelHandlerContext &ctx, MsgType &msg, ByteBuf &out) = 0;
@@ -197,7 +202,7 @@ protected:
         AnyPtr any;
         auto byteBuf = makeAnyIn<ByteBuf>(any);
         if constexpr (std::is_same_v<MsgType, Any>) {
-            encode(ctx, msg, *byteBuf);
+            encode(ctx, *msg, *byteBuf);
         } else {
             encode(ctx, *msg->as<MsgType>(), *byteBuf);
         }

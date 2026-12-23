@@ -7,7 +7,6 @@
 #include <unistd.h>
 
 #include "Any.hpp"
-#include "ByteBuf.hpp"
 #include "Future.hpp"
 #include "util/LinkedList.hpp"
 
@@ -394,9 +393,9 @@ public:
     ~ChannelPipeline() = default;
 
     template <typename T, typename ...Args>
-    ChannelPipeline &emplaceLast(Args&&... args)
+    ChannelPipeline &emplaceLast(std::string name, Args&&... args)
     {
-        return addLast(typeid(T).name(), std::make_shared<T>(std::forward<Args>(args)...));
+        return addLast(std::move(name), std::make_shared<T>(std::forward<Args>(args)...));
     }
 
     ChannelPipeline &addLast(ChannelHandlerPtr handler) {
@@ -686,7 +685,9 @@ public:
 
     EventLoopPtr executor() { return mExecutor; }
     ChannelPipeline &pipeline() { return mPipeline; }
+    
     FuturePtr<void> closeFuture() { return mCloseFuture->future(); }
+    FuturePtr<void> connectFuture() { return mConnectPromise->future(); }
 
     template<typename E>
     PromisePtr<E> newPromise() { return makePromise<E>(mExecutor); }
@@ -784,10 +785,9 @@ public:
         return mChannel->connect(host, port);
     }
 
-    Bootstrap &channel(Channel **out) {
+    ChannelPtr channel() {
         initAndRegister();
-        *out = mChannel.get();
-        return *this;
+        return mChannel;
     }
 };
 
@@ -866,10 +866,10 @@ public:
         initAndRegister();
         auto handler = std::make_shared<E>(std::forward<Args>(args)...);
         if (mExecutor->inEventLoop()) {
-            mChannel->pipeline().template emplaceLast<AcceptHandler>(std::move(handler));
+            mChannel->pipeline().template emplaceLast<AcceptHandler>("AcceptHandler", std::move(handler));
         } else {
-            mExecutor->post([channel = mChannel, handler]() {
-                channel->pipeline().template emplaceLast<AcceptHandler>(handler);
+            mExecutor->post([channel = mChannel, handler]() mutable {
+                channel->pipeline().template emplaceLast<AcceptHandler>("AcceptHandler", std::move(handler));
             });
         }
         return *this;

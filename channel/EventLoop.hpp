@@ -3,15 +3,15 @@
 #define HYSBURG_EVENT_LOOP_H
 
 #include <cstdint>
-#include <map>
 #include <atomic>
 #include <mutex>
 #include <condition_variable>
-#include <utility>
 #include <thread>
 #include <functional>
 
 #include <uv.h>
+
+#include "Util.hpp"
 
 namespace hysburg
 {
