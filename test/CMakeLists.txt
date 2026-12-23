@@ -16,6 +16,9 @@ target_link_libraries(mitm_test runtime)
 add_executable(udp_test udp_test.cpp)
 target_link_libraries(udp_test runtime)
 
+add_executable(proxy_test proxy_test.cpp)
+target_link_libraries(proxy_test runtime)
+
 add_executable(core_test core_test.cpp)
 target_link_libraries(core_test runtime)
 add_test(NAME core_test COMMAND core_test)
