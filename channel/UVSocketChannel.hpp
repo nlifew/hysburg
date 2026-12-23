@@ -1,7 +1,9 @@
 #ifndef HYSBURG_UV_SOCKET_CHANNEL_HPP
 #define HYSBURG_UV_SOCKET_CHANNEL_HPP
 
+#include "ByteBuf.hpp"
 #include "Channel.hpp"
+#include "Util.hpp"
 
 namespace hysburg
 {
@@ -191,18 +193,41 @@ protected:
     }
 
     void doClose() override {
+        if (UNLIKELY(mRegisterPromise == nullptr)) {
+            // 不常见的 case，说明这个 Channel 还没来得及register就没了
+            onClose();
+            return;
+        }
+        // register 失败了，自然不需要 close
+        if (!mRegisterPromise->retain().isSuccess()) {
+            onClose();
+            return;
+        }
+        if (uv_is_closing(reinterpret_cast<uv_handle_t*>(&mTcp))) {
+            return;
+        }
+        // 关闭 socket
+        uv_close(reinterpret_cast<uv_handle_t*>(&mTcp), [](uv_handle_t* handle) {
+            static_cast<UVSocketChannel *>(handle->data)->onClose();
+        });
+    }
+
+    void onClose() {
+        // XXX 如果正在 connect 时 close 了，会怎样?
+
         // 关闭整条流水线
         if (mPipeline.isActive()) {
             mPipeline.fireChannelInactive();
         }
-        mPipeline.removeAllHandlers();
+        if (mExecutor) {
+            mPipeline.removeAllHandlers();
+        }
         setResult(true, mCloseFuture);
 
-        // 关闭 socket
-        uv_close((uv_handle_t *)&mTcp, [](uv_handle_t* handle) {
-            auto self = static_cast<UVSocketChannel *>(handle->data);
-            self->mSelf.reset();
-        });
+        // 不立即析构，各个 Handler 还有最后一次机会执行自己的代码
+        if (mExecutor) {
+            mExecutor->post([self = std::move(mSelf)]() {});
+        }
     }
 
 public:
